@@ -263,6 +263,46 @@ async def test_manager_propagates_openai_transcription_api_base_to_channels():
 
 
 @pytest.mark.asyncio
+async def test_manager_propagates_openrouter_transcription_settings_to_channels():
+    from nanobot.channels.manager import ChannelManager
+
+    fake_config = SimpleNamespace(
+        channels=ChannelsConfig.model_validate({
+            "fakeplugin": {"enabled": True, "allowFrom": ["*"]},
+            "transcriptionProvider": "openrouter",
+            "transcriptionModel": "openai/whisper-large-v3-turbo",
+            "transcriptionLanguage": "en",
+        }),
+        providers=SimpleNamespace(
+            openrouter=SimpleNamespace(
+                api_key="openrouter-key",
+                api_base="https://openrouter.ai/api/v1",
+            ),
+            openai=SimpleNamespace(api_key="openai-key", api_base=""),
+            groq=SimpleNamespace(api_key="groq-key", api_base=""),
+        ),
+    )
+
+    with patch(
+        "nanobot.channels.registry.discover_all",
+        return_value={"fakeplugin": _FakePlugin},
+    ):
+        mgr = ChannelManager.__new__(ChannelManager)
+        mgr.config = fake_config
+        mgr.bus = MessageBus()
+        mgr.channels = {}
+        mgr._dispatch_task = None
+        mgr._init_channels()
+
+    channel = mgr.channels["fakeplugin"]
+    assert channel.transcription_provider == "openrouter"
+    assert channel.transcription_api_key == "openrouter-key"
+    assert channel.transcription_api_base == "https://openrouter.ai/api/v1"
+    assert channel.transcription_model == "openai/whisper-large-v3-turbo"
+    assert channel.transcription_language == "en"
+
+
+@pytest.mark.asyncio
 async def test_base_channel_passes_api_base_to_openai_transcription_provider():
     """BaseChannel.transcribe_audio must forward transcription_api_base to OpenAI."""
     from nanobot.providers import transcription as transcription_mod
@@ -276,9 +316,10 @@ async def test_base_channel_passes_api_base_to_openai_transcription_provider():
     captured: dict[str, object] = {}
 
     class _StubOpenAI:
-        def __init__(self, api_key=None, api_base=None, language=None):
+        def __init__(self, api_key=None, api_base=None, model=None, language=None):
             captured["api_key"] = api_key
             captured["api_base"] = api_base
+            captured["model"] = model
             captured["language"] = language
 
         async def transcribe(self, file_path):
@@ -290,6 +331,7 @@ async def test_base_channel_passes_api_base_to_openai_transcription_provider():
     assert result == "ok"
     assert captured["api_key"] == "k"
     assert captured["api_base"] == "http://override/v1/audio/transcriptions"
+    assert captured["model"] is None
     assert captured["language"] == "en"
 
 
@@ -319,9 +361,10 @@ async def test_base_channel_passes_language_to_groq_transcription_provider():
     captured: dict[str, object] = {}
 
     class _StubGroq:
-        def __init__(self, api_key=None, api_base=None, language=None):
+        def __init__(self, api_key=None, api_base=None, model=None, language=None):
             captured["api_key"] = api_key
             captured["api_base"] = api_base
+            captured["model"] = model
             captured["language"] = language
 
         async def transcribe(self, file_path):
@@ -333,7 +376,42 @@ async def test_base_channel_passes_language_to_groq_transcription_provider():
     assert result == "ok"
     assert captured["api_key"] == "k"
     assert captured["api_base"] == "http://override/v1/audio/transcriptions"
+    assert captured["model"] is None
     assert captured["language"] == "ko"
+
+
+@pytest.mark.asyncio
+async def test_base_channel_passes_openrouter_transcription_settings():
+    """BaseChannel.transcribe_audio must forward OpenRouter key/base/model/language."""
+    from nanobot.providers import transcription as transcription_mod
+
+    channel = _FakePlugin({"enabled": True, "allowFrom": ["*"]}, MessageBus())
+    channel.transcription_provider = "openrouter"
+    channel.transcription_api_key = "k"
+    channel.transcription_api_base = "https://openrouter.ai/api/v1"
+    channel.transcription_model = "openai/whisper-large-v3-turbo"
+    channel.transcription_language = "en"
+
+    captured: dict[str, object] = {}
+
+    class _StubOpenRouter:
+        def __init__(self, api_key=None, api_base=None, model=None, language=None):
+            captured["api_key"] = api_key
+            captured["api_base"] = api_base
+            captured["model"] = model
+            captured["language"] = language
+
+        async def transcribe(self, file_path):
+            return "ok"
+
+    with patch.object(transcription_mod, "OpenRouterTranscriptionProvider", _StubOpenRouter):
+        result = await channel.transcribe_audio("/tmp/does-not-matter.ogg")
+
+    assert result == "ok"
+    assert captured["api_key"] == "k"
+    assert captured["api_base"] == "https://openrouter.ai/api/v1"
+    assert captured["model"] == "openai/whisper-large-v3-turbo"
+    assert captured["language"] == "en"
 
 
 # ---------------------------------------------------------------------------

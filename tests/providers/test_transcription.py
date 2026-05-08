@@ -8,7 +8,11 @@ from unittest.mock import AsyncMock, patch
 import httpx
 import pytest
 
-from nanobot.providers.transcription import GroqTranscriptionProvider, OpenAITranscriptionProvider
+from nanobot.providers.transcription import (
+    GroqTranscriptionProvider,
+    OpenAITranscriptionProvider,
+    OpenRouterTranscriptionProvider,
+)
 
 
 @pytest.fixture
@@ -126,6 +130,49 @@ async def test_groq_does_not_retry_on_auth_error(audio_file: Path) -> None:
         result = await provider.transcribe(audio_file)
     assert result == ""
     assert post.await_count == 1
+
+
+# ---------------------------------------------------------------------------
+# OpenRouter provider - JSON/base64 audio payload
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_openrouter_posts_json_audio_payload(audio_file: Path) -> None:
+    provider = OpenRouterTranscriptionProvider(
+        api_key="sk-or-test",
+        model="openai/whisper-large-v3-turbo",
+        language="en",
+    )
+    post = AsyncMock(return_value=_response(200, {"text": "openrouter ok"}))
+    with patch("httpx.AsyncClient.post", post), patch("asyncio.sleep", AsyncMock()):
+        result = await provider.transcribe(audio_file)
+
+    assert result == "openrouter ok"
+    assert post.await_count == 1
+    call = post.await_args_list[0]
+    assert call.kwargs["json"]["model"] == "openai/whisper-large-v3-turbo"
+    assert call.kwargs["json"]["input_audio"]["format"] == "ogg"
+    assert call.kwargs["json"]["language"] == "en"
+    assert call.kwargs["json"]["input_audio"]["data"]
+    assert "files" not in call.kwargs
+
+
+def test_openrouter_transcription_provider_normalizes_api_base_argument() -> None:
+    default = OpenRouterTranscriptionProvider(api_key="sk-or-test")
+    assert default.api_url == "https://openrouter.ai/api/v1/audio/transcriptions"
+
+    root = OpenRouterTranscriptionProvider(
+        api_key="sk-or-test",
+        api_base="https://openrouter.ai/api/v1",
+    )
+    assert root.api_url == "https://openrouter.ai/api/v1/audio/transcriptions"
+
+    endpoint = OpenRouterTranscriptionProvider(
+        api_key="sk-or-test",
+        api_base="https://proxy.example.test/audio/transcriptions",
+    )
+    assert endpoint.api_url == "https://proxy.example.test/audio/transcriptions"
 
 
 # ---------------------------------------------------------------------------

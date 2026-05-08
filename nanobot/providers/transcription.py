@@ -1,6 +1,7 @@
-"""Voice transcription providers (Groq and OpenAI Whisper)."""
+"""Voice transcription providers."""
 
 import asyncio
+import base64
 import os
 from pathlib import Path
 
@@ -117,6 +118,118 @@ async def _post_transcription_with_retry(
             return payload.get("text", "")
 
 
+async def _post_json_transcription_with_retry(
+    url: str,
+    *,
+    api_key: str | None,
+    path: Path,
+    model: str,
+    provider_label: str,
+    language: str | None = None,
+) -> str:
+    """POST a JSON/base64 transcription request with the shared retry policy."""
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        logger.exception("{} transcription error: cannot read audio file: {}", provider_label, e)
+        return ""
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    audio_format = _infer_audio_format(path)
+    encoded = base64.b64encode(data).decode("ascii")
+
+    async with httpx.AsyncClient() as client:
+        for attempt in range(_MAX_RETRIES + 1):
+            payload: dict[str, object] = {
+                "model": model,
+                "input_audio": {
+                    "data": encoded,
+                    "format": audio_format,
+                },
+            }
+            if language:
+                payload["language"] = language
+            try:
+                response = await client.post(url, headers=headers, json=payload, timeout=60.0)
+            except _RETRYABLE_EXCEPTIONS as e:
+                if attempt < _MAX_RETRIES:
+                    logger.warning(
+                        "{} transcription transient error (attempt {}/{}): {}",
+                        provider_label,
+                        attempt + 1,
+                        _MAX_RETRIES + 1,
+                        e,
+                    )
+                    await asyncio.sleep(_BACKOFF_S[attempt])
+                    continue
+                logger.exception(
+                    "{} transcription error after {} attempts: {}",
+                    provider_label,
+                    _MAX_RETRIES + 1,
+                    e,
+                )
+                return ""
+            except Exception as e:
+                logger.exception("{} transcription error: {}", provider_label, e)
+                return ""
+
+            if response.status_code in _RETRYABLE_STATUS and attempt < _MAX_RETRIES:
+                logger.warning(
+                    "{} transcription transient HTTP {} (attempt {}/{})",
+                    provider_label,
+                    response.status_code,
+                    attempt + 1,
+                    _MAX_RETRIES + 1,
+                )
+                await asyncio.sleep(_BACKOFF_S[attempt])
+                continue
+
+            try:
+                response.raise_for_status()
+            except Exception as e:
+                logger.exception("{} transcription error: {}", provider_label, e)
+                return ""
+
+            try:
+                payload = response.json()
+            except Exception as e:
+                logger.exception(
+                    "{} transcription error: malformed response body: {}",
+                    provider_label,
+                    e,
+                )
+                return ""
+            if not isinstance(payload, dict):
+                logger.error(
+                    "{} transcription error: unexpected response shape: {!r}",
+                    provider_label,
+                    type(payload).__name__,
+                )
+                return ""
+            return payload.get("text", "")
+
+
+def _infer_audio_format(path: Path) -> str:
+    suffix = path.suffix.lower().lstrip(".")
+    if suffix == "oga":
+        return "ogg"
+    if suffix in {"ogg", "mp3", "wav", "m4a", "flac", "webm", "aac", "mp4", "mpeg"}:
+        return suffix
+    return suffix or "ogg"
+
+
+def _normalize_transcription_url(api_base: str | None, default_url: str) -> str:
+    if not api_base:
+        return default_url
+    base = api_base.rstrip("/")
+    if base.endswith("/audio/transcriptions"):
+        return base
+    return f"{base}/audio/transcriptions"
+
+
 class OpenAITranscriptionProvider:
     """Voice transcription provider using OpenAI's Whisper API."""
 
@@ -124,14 +237,15 @@ class OpenAITranscriptionProvider:
         self,
         api_key: str | None = None,
         api_base: str | None = None,
+        model: str | None = None,
         language: str | None = None,
     ):
         self.api_key = api_key or os.environ.get("OPENAI_API_KEY")
-        self.api_url = (
-            api_base
-            or os.environ.get("OPENAI_TRANSCRIPTION_BASE_URL")
-            or "https://api.openai.com/v1/audio/transcriptions"
+        self.api_url = _normalize_transcription_url(
+            api_base or os.environ.get("OPENAI_TRANSCRIPTION_BASE_URL"),
+            "https://api.openai.com/v1/audio/transcriptions",
         )
+        self.model = model or "whisper-1"
         self.language = language or None
 
     async def transcribe(self, file_path: str | Path) -> str:
@@ -146,8 +260,44 @@ class OpenAITranscriptionProvider:
             self.api_url,
             api_key=self.api_key,
             path=path,
-            model="whisper-1",
+            model=self.model,
             provider_label="OpenAI",
+            language=self.language,
+        )
+
+
+class OpenRouterTranscriptionProvider:
+    """Voice transcription provider using OpenRouter's STT API."""
+
+    def __init__(
+        self,
+        api_key: str | None = None,
+        api_base: str | None = None,
+        model: str | None = None,
+        language: str | None = None,
+    ):
+        self.api_key = api_key or os.environ.get("OPENROUTER_API_KEY")
+        self.api_url = _normalize_transcription_url(
+            api_base or os.environ.get("OPENROUTER_TRANSCRIPTION_BASE_URL"),
+            "https://openrouter.ai/api/v1/audio/transcriptions",
+        )
+        self.model = model or "openai/whisper-large-v3-turbo"
+        self.language = language or None
+
+    async def transcribe(self, file_path: str | Path) -> str:
+        if not self.api_key:
+            logger.warning("OpenRouter API key not configured for transcription")
+            return ""
+        path = Path(file_path)
+        if not path.exists():
+            logger.error("Audio file not found: {}", file_path)
+            return ""
+        return await _post_json_transcription_with_retry(
+            self.api_url,
+            api_key=self.api_key,
+            path=path,
+            model=self.model,
+            provider_label="OpenRouter",
             language=self.language,
         )
 
@@ -163,14 +313,15 @@ class GroqTranscriptionProvider:
         self,
         api_key: str | None = None,
         api_base: str | None = None,
+        model: str | None = None,
         language: str | None = None,
     ):
         self.api_key = api_key or os.environ.get("GROQ_API_KEY")
-        self.api_url = (
-            api_base
-            or os.environ.get("GROQ_BASE_URL")
-            or "https://api.groq.com/openai/v1/audio/transcriptions"
+        self.api_url = _normalize_transcription_url(
+            api_base or os.environ.get("GROQ_BASE_URL"),
+            "https://api.groq.com/openai/v1/audio/transcriptions",
         )
+        self.model = model or "whisper-large-v3"
         self.language = language or None
 
     async def transcribe(self, file_path: str | Path) -> str:
@@ -196,7 +347,7 @@ class GroqTranscriptionProvider:
             self.api_url,
             api_key=self.api_key,
             path=path,
-            model="whisper-large-v3",
+            model=self.model,
             provider_label="Groq",
             language=self.language,
         )

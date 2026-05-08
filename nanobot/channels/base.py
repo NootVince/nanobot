@@ -25,6 +25,7 @@ class BaseChannel(ABC):
     transcription_provider: str = "groq"
     transcription_api_key: str = ""
     transcription_api_base: str = ""
+    transcription_model: str | None = None
     transcription_language: str | None = None
     send_progress: bool = True
     send_tool_hints: bool = False
@@ -43,7 +44,7 @@ class BaseChannel(ABC):
         self._running = False
 
     async def transcribe_audio(self, file_path: str | Path) -> str:
-        """Transcribe an audio file via Whisper (OpenAI or Groq). Returns empty string on failure."""
+        """Transcribe an audio file via Whisper. Returns empty string on failure."""
         if not self.transcription_api_key:
             return ""
         try:
@@ -52,6 +53,15 @@ class BaseChannel(ABC):
                 provider = OpenAITranscriptionProvider(
                     api_key=self.transcription_api_key,
                     api_base=self.transcription_api_base or None,
+                    model=self.transcription_model or None,
+                    language=self.transcription_language or None,
+                )
+            elif self.transcription_provider == "openrouter":
+                from nanobot.providers.transcription import OpenRouterTranscriptionProvider
+                provider = OpenRouterTranscriptionProvider(
+                    api_key=self.transcription_api_key,
+                    api_base=self.transcription_api_base or None,
+                    model=self.transcription_model or None,
                     language=self.transcription_language or None,
                 )
             else:
@@ -59,6 +69,7 @@ class BaseChannel(ABC):
                 provider = GroqTranscriptionProvider(
                     api_key=self.transcription_api_key,
                     api_base=self.transcription_api_base or None,
+                    model=self.transcription_model or None,
                     language=self.transcription_language or None,
                 )
             return await provider.transcribe(file_path)

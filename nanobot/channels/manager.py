@@ -71,6 +71,7 @@ class ChannelManager:
         transcription_provider = self.config.channels.transcription_provider
         transcription_key = self._resolve_transcription_key(transcription_provider)
         transcription_base = self._resolve_transcription_base(transcription_provider)
+        transcription_model = self.config.channels.transcription_model
         transcription_language = self.config.channels.transcription_language
 
         for name, cls in discover_all().items():
@@ -97,6 +98,7 @@ class ChannelManager:
                 channel.transcription_provider = transcription_provider
                 channel.transcription_api_key = transcription_key
                 channel.transcription_api_base = transcription_base
+                channel.transcription_model = transcription_model
                 channel.transcription_language = transcription_language
                 channel.send_progress = self._resolve_bool_override(
                     section, "send_progress", self.config.channels.send_progress,
@@ -114,6 +116,8 @@ class ChannelManager:
     def _resolve_transcription_key(self, provider: str) -> str:
         """Pick the API key for the configured transcription provider."""
         try:
+            if provider == "openrouter":
+                return self.config.providers.openrouter.api_key
             if provider == "openai":
                 return self.config.providers.openai.api_key
             return self.config.providers.groq.api_key
@@ -123,6 +127,8 @@ class ChannelManager:
     def _resolve_transcription_base(self, provider: str) -> str:
         """Pick the API base URL for the configured transcription provider."""
         try:
+            if provider == "openrouter":
+                return self.config.providers.openrouter.api_base or ""
             if provider == "openai":
                 return self.config.providers.openai.api_base or ""
             return self.config.providers.groq.api_base or ""
